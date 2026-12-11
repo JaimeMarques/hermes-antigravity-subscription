@@ -1025,6 +1025,68 @@ _INFLIGHT_REPLAY_PREFIX = "[STILL IN PROGRESS"
 _USER_MESSAGES_HEADING = "## User Messages (verbatim, newest first)"
 _RESTATED_REQUEST_CAP = 2_000
 
+# LCM-X (the lcm-x context engine) renders its compacted view as user rows of
+# its own. A summary part is "[<Label> Summary (dN, node M)]\n<body>\n[Expand
+# for details: ...]"; several parts are joined by "\n\n---\n\n". When LCM-X
+# keeps the active ask, it puts it first under the preserved-objective header,
+# followed by the summary parts. Hermes' role-alternation repair can also glue
+# the next real user row behind the parts ("parts\n\nask"). Only the ask may be
+# restated on tool-loop turns; restating the row re-sends every summary body.
+_LCM_PRESERVED_OBJECTIVE_PREFIX = "[Current user objective preserved from compacted history]"
+_LCM_SUMMARY_PART_HEAD_RE = re.compile(
+    r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)\]\n"
+)
+_LCM_EXPAND_MARKER = "\n[Expand for details:"
+_LCM_PART_SEPARATOR = "\n\n---\n\n"
+
+
+def _lcm_summary_parts_end(text: str) -> int | None:
+    """End offset of the LCM summary parts *text* starts with, else None.
+
+    A part without an expand footer runs to the end of the text.
+    """
+    if not _LCM_SUMMARY_PART_HEAD_RE.match(text):
+        return None
+    pos = 0
+    while True:
+        head = _LCM_SUMMARY_PART_HEAD_RE.match(text, pos)
+        if head is None:
+            return pos
+        footer = text.find(_LCM_EXPAND_MARKER, head.end())
+        if footer < 0:
+            return len(text)
+        line_end = text.find("\n", footer + 1)
+        pos = len(text) if line_end < 0 else line_end
+        nxt = pos + len(_LCM_PART_SEPARATOR)
+        if not (text.startswith(_LCM_PART_SEPARATOR, pos) and _LCM_SUMMARY_PART_HEAD_RE.match(text, nxt)):
+            return pos
+        pos = nxt
+
+
+def _lcm_carrier_ask(text: str) -> str | None:
+    """The live ask an LCM-X context row carries.
+
+    Returns None when *text* is not an LCM-X row, "" for pure scaffolding
+    (summary parts only), else the ask: a real user row glued behind the
+    summary parts wins over the preserved objective, which is older.
+    """
+    head = text.lstrip()
+    if head.startswith(_LCM_PRESERVED_OBJECTIVE_PREFIX):
+        body = head[len(_LCM_PRESERVED_OBJECTIVE_PREFIX):]
+        objective, parts = body, ""
+        cut = body.find(_LCM_PART_SEPARATOR)
+        while cut >= 0:
+            if _LCM_SUMMARY_PART_HEAD_RE.match(body, cut + len(_LCM_PART_SEPARATOR)):
+                objective, parts = body[:cut], body[cut + len(_LCM_PART_SEPARATOR):]
+                break
+            cut = body.find(_LCM_PART_SEPARATOR, cut + 1)
+        glued = _lcm_carrier_ask(parts) if parts else None
+        return glued or objective.strip()
+    end = _lcm_summary_parts_end(head)
+    if end is None:
+        return None
+    return head[end:].strip()
+
 
 def _is_compaction_summary_text(text: str) -> bool:
     """True only for a message that carries the compaction summary layout.
@@ -1035,6 +1097,8 @@ def _is_compaction_summary_text(text: str) -> bool:
     tool-result turns.
     """
     head = text.lstrip()
+    if _lcm_carrier_ask(head):
+        return True
     if not (head.startswith(_COMPACTION_SUMMARY_PREFIX) or head.startswith("[PRIOR CONTEXT")):
         return False
     return _SUMMARY_END_MARKER in text or _USER_MESSAGES_HEADING in text
@@ -1049,6 +1113,9 @@ def _cap_restated_request(text: str) -> str:
 
 def _extract_request_from_summary(text: str) -> str:
     """Extract the live ask inside a compaction summary, never the summary body."""
+    lcm_ask = _lcm_carrier_ask(text)
+    if lcm_ask:
+        return _cap_restated_request(lcm_ask)
     if _SUMMARY_END_MARKER in text:
         after = text.split(_SUMMARY_END_MARKER, 1)[1]
         newline = after.find("\n")
@@ -1100,7 +1167,6 @@ def _request_for_restatement(text: str) -> str:
 _COMPACTION_HANDOFF_PREFIX = "[CONTEXT COMPACTION — REFERENCE ONLY]"
 _COMPACTION_LEGACY_PREFIX = "[CONTEXT SUMMARY]:"
 _COMPACTION_MERGED_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
-_LCM_SUMMARY_HEAD_RE = re.compile(r"^\[(?:Durable|Session Arc|Recent) Summary \(")
 _COMPRESSION_CONTINUATION_TEXTS = frozenset({
     "Continue from the compressed conversation context above. "
     "This marker exists because no human user turn was available.",
@@ -1131,7 +1197,7 @@ def _is_synthetic_summary_text(message: dict[str, Any], rendered: str | None = N
         return True
     if _COMPACTION_MERGED_DELIMITER in stripped:
         return True
-    if _LCM_SUMMARY_HEAD_RE.match(stripped):
+    if _lcm_carrier_ask(stripped) == "":
         return True
     if text.strip() in _COMPRESSION_CONTINUATION_TEXTS:
         return True
