@@ -180,5 +180,105 @@ class TestToolLoopKeepsUserRequest(unittest.TestCase):
         self.assertIn("keep this ask", _latest_user_text([{"role": "user", "content": summary}]))
 
 
+    def test_compaction_carrier_never_duplicates_summary_into_delta_or_objective(self):
+        summary_body = "SUMMARY_FILLER_" + ("x" * 60000) + "_END_SUMMARY"
+        kickoff = (
+            "CONTEXT:\n" + ("background rule line\n" * 60)
+            + "\nTASK:\nPort guarded Admin Promotions Show fixture"
+        )
+        carrier = (
+            "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below. "
+            "This is a handoff from a previous context window.\n"
+            + summary_body
+            + "\n--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---\n\n"
+            + "[STILL IN PROGRESS — this is the active request, restated after the compaction boundary because it was not finished yet. Continue it; do not start over.]\n"
+            + kickoff
+        )
+        history = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": carrier},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ]
+        latest = _latest_user_text(history)
+        self.assertEqual(latest, kickoff)
+        self.assertNotIn("SUMMARY_FILLER_", latest)
+
+        delta = _format_delta_prompt(history[-2:], pending_user_text=latest)
+        self.assertNotIn("SUMMARY_FILLER_", delta)
+        self.assertNotIn("background rule line", delta)
+        self.assertIn("Port guarded Admin Promotions Show fixture", delta)
+        self.assertLess(len(delta), 2000)
+
+        full = _format_messages_as_prompt(history)
+        # Summary appears ONCE (in the transcript), never in objective or tail reminder.
+        self.assertEqual(full.count("SUMMARY_FILLER_"), 1)
+        head = full[: full.index("Conversation transcript:")]
+        tail = full[full.index("### LATEST TOOL RESULTS RECEIVED."):]
+        self.assertNotIn("SUMMARY_FILLER_", head)
+        self.assertNotIn("SUMMARY_FILLER_", tail)
+        self.assertIn("Port guarded Admin Promotions Show fixture", head)
+        self.assertIn("Port guarded Admin Promotions Show fixture", tail)
+
+    def test_standalone_compaction_and_lcm_summaries_are_skipped(self):
+        standalone = (
+            "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below.\n"
+            + ("old " * 5000)
+        )
+        lcm = "[Durable Summary (d2, node 347)]\n- old work summary"
+        history = [
+            {"role": "user", "content": QUESTION},
+            {"role": "user", "content": standalone},
+            {"role": "user", "content": lcm},
+            {"role": "tool", "tool_call_id": "c1", "content": "done"},
+        ]
+        self.assertEqual(_latest_user_text(history), QUESTION)
+        # Scaffolding with no real user turn before it yields no ask at all.
+        self.assertEqual(_latest_user_text([{"role": "user", "content": standalone}]), "")
+        self.assertEqual(_latest_user_text([{"role": "user", "content": lcm}]), "")
+        full = _format_messages_as_prompt([{"role": "user", "content": standalone}])
+        self.assertNotIn("### ACTIVE OBJECTIVE:", full)
+        self.assertNotIn("### LATEST USER REQUEST TO ANSWER:", full)
+        self.assertEqual(full.count("[CONTEXT COMPACTION — REFERENCE ONLY]"), 1)
+        # An LCM summary as the newest user row keeps the real ask as the objective.
+        lcm_history = [
+            {"role": "user", "content": QUESTION},
+            {"role": "assistant", "content": "working"},
+            {"role": "user", "content": lcm},
+        ]
+        lcm_full = _format_messages_as_prompt(lcm_history)
+        self.assertIn("### ACTIVE OBJECTIVE:", lcm_full)
+        self.assertIn(QUESTION, lcm_full)
+        self.assertEqual(lcm_full.count("- old work summary"), 1)
+
+    def test_initial_subagent_kickoff_keeps_full_context_verbatim(self):
+        kickoff = "CONTEXT:\nRule 1: never clone.\n\nTASK:\nPort widget"
+        full = _format_messages_as_prompt([{"role": "user", "content": kickoff}])
+        self.assertIn("Rule 1: never clone.", full)
+        self.assertIn("Port widget", full)
+        delta = _format_delta_prompt([{"role": "user", "content": kickoff}])
+        self.assertIn("Rule 1: never clone.", delta)
+
+    def test_user_quoting_compaction_tag_is_not_misclassified(self):
+        quoted = "[CONTEXT COMPACTION — REFERENCE ONLY] — what does this header mean?"
+        self.assertEqual(_latest_user_text([{"role": "user", "content": quoted}]), quoted)
+
+    def test_large_internal_notification_is_bounded_in_tool_loop_delta(self):
+        notif = (
+            "[IMPORTANT: 2 background subagent delegations completed]\n"
+            + ("detail line " * 3000)
+            + "\n[INTERNAL NOTIFICATION — generated by the Hermes gateway, not written by a human user.]"
+        )
+        delta = _format_delta_prompt(
+            [{"role": "tool", "tool_call_id": "c1", "content": "ok"}],
+            pending_user_text=notif,
+        )
+        self.assertLess(len(delta), 4000)
+        self.assertIn("full internal notification is already in the conversation above", delta)
+
 if __name__ == "__main__":
     unittest.main()

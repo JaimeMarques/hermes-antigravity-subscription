@@ -3,6 +3,9 @@
 > [!WARNING]
 > **Deprecated as of v1.0.36.** Existing installations can still use this provider. For new setups, choose a maintained provider in `hermes model`.
 
+> [!NOTE]
+> **Fork patch (JaimeMarques).** On top of v1.0.36, this fork fixes a context death spiral: LCM/Durable-summary user rows, legacy compaction prefixes, marker-less compaction handoffs, and synthetic compression continuations are never restated as "the user request" on tool-loop turns, and oversized subagent/internal-notification reminders are condensed. Regression tests live in `tests/test_tool_loop_user_request.py`.
+
 <p align="center">
   <img src="assets/banner.jpg" alt="Antigravity Subscription DirectSDK Banner" width="100%" />
 </p>
