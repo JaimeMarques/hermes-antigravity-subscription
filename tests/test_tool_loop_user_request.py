@@ -280,5 +280,76 @@ class TestToolLoopKeepsUserRequest(unittest.TestCase):
         self.assertLess(len(delta), 4000)
         self.assertIn("full internal notification is already in the conversation above", delta)
 
+    def _lcm_parts(self) -> str:
+        return (
+            "[Recent Summary (d0, node 1089)]\n## Context\n"
+            + ("LCM_FILLER earlier work line\n" * 1500)
+            + "[Expand for details: tool outputs and file listings]"
+            + "\n\n---\n\n"
+            + "[Session Arc Summary (d1, node 1090)]\n- older arc\n"
+            + "[Expand for details: earlier sessions]"
+        )
+
+    def _assert_lcm_row_restates_only(self, row: str, ask: str) -> None:
+        history = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": row},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ]
+        latest = _latest_user_text(history)
+        self.assertEqual(latest, ask)
+
+        delta = _format_delta_prompt(history[-2:], pending_user_text=latest)
+        self.assertNotIn("LCM_FILLER", delta)
+        self.assertIn(ask, delta)
+        self.assertLess(len(delta), 2000)
+
+        full = _format_messages_as_prompt(history)
+        # The summary stays in the transcript once; objective and tail restate the ask only.
+        self.assertEqual(full.count("[Recent Summary (d0, node 1089)]"), 1)
+        head = full[: full.index("Conversation transcript:")]
+        tail = full[full.index("### LATEST TOOL RESULTS RECEIVED."):]
+        self.assertNotIn("LCM_FILLER", head)
+        self.assertNotIn("LCM_FILLER", tail)
+        self.assertIn(ask, tail)
+
+    def test_lcm_preserved_objective_row_restates_only_the_objective(self):
+        # LCM-X's real post-compaction row: preserved objective, then the summary parts.
+        objective = "- Fix the release build and rerun the suite."
+        row = (
+            "[Current user objective preserved from compacted history]\n"
+            + objective + "\n\n---\n\n" + self._lcm_parts()
+        )
+        self._assert_lcm_row_restates_only(row, objective)
+
+    def test_lcm_summary_glued_to_real_ask_keeps_the_ask(self):
+        # Hermes' role-alternation repair merges the summary row with the next
+        # real user row ("summary\n\nask"); the ask must not be skipped as scaffolding.
+        ask = "Now open the PR against main."
+        self._assert_lcm_row_restates_only(self._lcm_parts() + "\n\n" + ask, ask)
+        glued_after_objective = (
+            "[Current user objective preserved from compacted history]\n- older objective"
+            + "\n\n---\n\n" + self._lcm_parts() + "\n\n" + ask
+        )
+        self._assert_lcm_row_restates_only(glued_after_objective, ask)
+
+    def test_pure_lcm_summary_parts_are_scaffolding(self):
+        history = [
+            {"role": "user", "content": QUESTION},
+            {"role": "assistant", "content": "working"},
+            {"role": "user", "content": self._lcm_parts()},
+            {"role": "tool", "tool_call_id": "c1", "content": "done"},
+        ]
+        self.assertEqual(_latest_user_text(history), QUESTION)
+        # Text that only quotes the objective header mid-message is a normal ask.
+        quoted = "What does [Current user objective preserved from compacted history] mean?"
+        self.assertEqual(_latest_user_text([{"role": "user", "content": quoted}]), quoted)
+
+
 if __name__ == "__main__":
     unittest.main()
