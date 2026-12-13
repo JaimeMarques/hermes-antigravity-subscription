@@ -705,39 +705,42 @@ def _linux_keyring_present() -> bool:
 # find-generic-password -s gemini -a antigravity` finds exactly that item, and
 # agy's cli.log reports "authenticated via keyring"). The absolute path is used
 # so a PATH entry cannot shadow the system binary.
+#
+# agy 1.5.30 moved the session to the unified Google sign-in, stored under
+# account "antigravity-unified" (same service), and dropped the legacy
+# "antigravity" item: agy's cli.log then reports "loaded unified token" and
+# "authenticated via keyring" while a legacy-only probe reads as logged out.
+# Both accounts are probed, legacy first.
 _SECURITY_BINARY = "/usr/bin/security"
-# Without -g or -w, find-generic-password prints only the item's attributes (to
-# stdout) and never the secret, so the probe never asks the keychain for the
-# credential and never triggers an access prompt.
-_SECURITY_PROBE_ARGV = [
-    _SECURITY_BINARY,
-    "find-generic-password",
-    "-s",
-    _KEYRING_SERVICE,
-    "-a",
-    _KEYRING_USERNAME,
-]
-# The -s/-a filters already select the exact pair; the markers re-check it so
-# the verdict never rests on the return code alone. Each is anchored on the
-# closing quote, so a hypothetical service "gemini-cli" does not match.
-_SECURITY_HIT_MARKERS = (
-    b'"svce"<blob>="' + _KEYRING_SERVICE.encode() + b'"',
-    b'"acct"<blob>="' + _KEYRING_USERNAME.encode() + b'"',
-)
+_MACOS_UNIFIED_KEYRING_USERNAME = "antigravity-unified"
+_MACOS_KEYRING_USERNAMES = (_KEYRING_USERNAME, _MACOS_UNIFIED_KEYRING_USERNAME)
 
 
-def _macos_keychain_present() -> bool:
-    """True if agy's macOS keychain item exists.
+def _security_probe_argv(account: str) -> list[str]:
+    # Without -g or -w, find-generic-password prints only the item's attributes
+    # (to stdout) and never the secret, so the probe never asks the keychain
+    # for the credential and never triggers an access prompt.
+    return [_SECURITY_BINARY, "find-generic-password", "-s", _KEYRING_SERVICE, "-a", account]
 
-    Zero-Exfiltration compliance: only item attributes are requested (no -g/-w),
-    so the credential never leaves the keychain. Fails closed like the Windows
-    probe: a missing binary, a timeout, or any non-zero rc (44 is "item not
-    found") reads as not authenticated. Uncached for the same reason as the
-    Linux probe: a cached verdict would outlive a logout or block a fresh login.
-    """
+
+def _security_hit_markers(account: str) -> tuple[bytes, bytes]:
+    # The -s/-a filters already select the exact pair; the markers re-check it
+    # so the verdict never rests on the return code alone. Each is anchored on
+    # the closing quote, so "gemini-cli" or "antigravity-cli" does not match.
+    return (
+        b'"svce"<blob>="' + _KEYRING_SERVICE.encode() + b'"',
+        b'"acct"<blob>="' + account.encode() + b'"',
+    )
+
+
+_SECURITY_PROBE_ARGV = _security_probe_argv(_KEYRING_USERNAME)
+_SECURITY_HIT_MARKERS = _security_hit_markers(_KEYRING_USERNAME)
+
+
+def _macos_keychain_item_present(account: str) -> bool:
     try:
         out = subprocess.run(
-            list(_SECURITY_PROBE_ARGV),
+            _security_probe_argv(account),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=_KEYRING_PROBE_TIMEOUT_SECONDS,
@@ -748,7 +751,19 @@ def _macos_keychain_present() -> bool:
     if out.returncode != 0:
         return False
     stdout = out.stdout or b""
-    return all(marker in stdout for marker in _SECURITY_HIT_MARKERS)
+    return all(marker in stdout for marker in _security_hit_markers(account))
+
+
+def _macos_keychain_present() -> bool:
+    """True if agy's macOS keychain item exists (legacy or unified account).
+
+    Zero-Exfiltration compliance: only item attributes are requested (no -g/-w),
+    so the credential never leaves the keychain. Fails closed like the Windows
+    probe: a missing binary, a timeout, or any non-zero rc (44 is "item not
+    found") reads as not authenticated. Uncached for the same reason as the
+    Linux probe: a cached verdict would outlive a logout or block a fresh login.
+    """
+    return any(_macos_keychain_item_present(account) for account in _MACOS_KEYRING_USERNAMES)
 
 
 def is_authenticated() -> bool:
