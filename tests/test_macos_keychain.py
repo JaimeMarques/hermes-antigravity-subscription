@@ -290,5 +290,74 @@ class IsolatedHomeKeychainTests(unittest.TestCase):
                     self.assertFalse(os.path.lexists(isolated_home / "Library" / "Keychains"))
 
 
+class UnifiedSessionMarkerTests(unittest.TestCase):
+    """``setup_isolated_home()`` exposes agy 1.5.30's unified sign-in marker."""
+
+    _MARKER = ".gemini/antigravity-unified-session"
+
+    def _home_with_marker(self, stack):
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        (home / ".gemini").mkdir()
+        (home / self._MARKER).write_bytes(b"")
+        return home
+
+    def test_links_the_real_marker(self):
+        with contextlib.ExitStack() as stack:
+            home = self._home_with_marker(stack)
+            cwd = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(_macos(home=home))
+            isolated_home, _ = setup_isolated_home(cwd)
+            link = isolated_home / self._MARKER
+            self.assertTrue(os.path.islink(link))
+            self.assertEqual(link.resolve(), (home / self._MARKER).resolve())
+
+    def test_linked_off_macos_too(self):
+        with contextlib.ExitStack() as stack:
+            home = self._home_with_marker(stack)
+            cwd = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(_macos(home=home))
+            stack.enter_context(patch("process.sys.platform", "linux"))
+            isolated_home, _ = setup_isolated_home(cwd)
+            self.assertTrue(os.path.islink(isolated_home / self._MARKER))
+
+    def test_reused_cwd_relinks_a_stale_link(self):
+        with contextlib.ExitStack() as stack:
+            home = self._home_with_marker(stack)
+            elsewhere = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "old-marker"
+            elsewhere.write_bytes(b"")
+            cwd = stack.enter_context(tempfile.TemporaryDirectory())
+            stale = Path(cwd) / "home" / self._MARKER
+            stale.parent.mkdir(parents=True)
+            os.symlink(elsewhere, stale)
+            stack.enter_context(_macos(home=home))
+            setup_isolated_home(cwd)
+            setup_isolated_home(cwd)  # idempotent on a second run
+            self.assertEqual(stale.resolve(), (home / self._MARKER).resolve())
+
+    def test_a_real_file_is_never_replaced(self):
+        with contextlib.ExitStack() as stack:
+            home = self._home_with_marker(stack)
+            cwd = stack.enter_context(tempfile.TemporaryDirectory())
+            existing = Path(cwd) / "home" / self._MARKER
+            existing.parent.mkdir(parents=True)
+            existing.write_text("user data")
+            stack.enter_context(_macos(home=home))
+            setup_isolated_home(cwd)
+            self.assertFalse(os.path.islink(existing))
+            self.assertEqual(existing.read_text(), "user data")
+
+    def test_skipped_without_marker_or_with_explicit_config_dir(self):
+        with contextlib.ExitStack() as stack:
+            home = self._home_with_marker(stack)
+            bare_home = stack.enter_context(tempfile.TemporaryDirectory())
+            config_dir = stack.enter_context(tempfile.TemporaryDirectory())
+            for case_home, case_config in ((bare_home, None), (home, config_dir)):
+                with self.subTest(home=case_home, config=case_config):
+                    cwd = stack.enter_context(tempfile.TemporaryDirectory())
+                    with _macos(home=case_home, config_dir=case_config):
+                        isolated_home, _ = setup_isolated_home(cwd)
+                    self.assertFalse(os.path.lexists(isolated_home / self._MARKER))
+
+
 if __name__ == "__main__":
     unittest.main()
