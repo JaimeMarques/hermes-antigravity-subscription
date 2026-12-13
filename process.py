@@ -911,7 +911,45 @@ def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
                         shutil.copy2(real_token, isolated_token)
 
     _link_macos_keychains(isolated_home)
+    _link_unified_session_marker(isolated_home)
     return isolated_home, isolated_gemini_dir
+
+
+# agy 1.5.30 keeps the unified Google sign-in in the keyring (account
+# "antigravity-unified") and only looks for it when this empty marker exists in
+# ~/.gemini. Without it, a child under the isolated HOME falls back to the
+# legacy item, finds none, and starts a browser sign-in: one new browser tab per
+# spawn, and the spawn times out (verified live on macOS: the usage probe timed
+# out every poll; the same probe with the marker linked authenticated via
+# keyring and returned the quota).
+_UNIFIED_SESSION_MARKER = "antigravity-unified-session"
+
+
+def _link_unified_session_marker(isolated_home: Path) -> None:
+    """Expose agy's unified sign-in marker inside the isolated HOME.
+
+    Only a symlink to the real marker is created; nothing is read or copied.
+    Skipped when ANTIGRAVITY_CONFIG_DIR is set (explicit token directory) or
+    when the user has no unified sign-in. A real file at the link path is never
+    replaced; a leftover link from a reused cwd is relinked.
+    """
+    if os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip():
+        return
+    real_marker = Path.home() / ".gemini" / _UNIFIED_SESSION_MARKER
+    if not real_marker.is_file():
+        return
+    isolated_marker = Path(isolated_home) / ".gemini" / _UNIFIED_SESSION_MARKER
+    with contextlib.suppress(OSError):
+        if isolated_marker.resolve() == real_marker.resolve():
+            return
+    if os.path.islink(isolated_marker):
+        with contextlib.suppress(OSError):
+            isolated_marker.unlink()
+    elif os.path.lexists(isolated_marker):
+        return  # a real file: never replace it
+    with contextlib.suppress(OSError):
+        isolated_marker.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(real_marker, isolated_marker)
 
 
 def _link_macos_keychains(isolated_home: Path) -> None:
