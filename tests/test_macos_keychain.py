@@ -42,6 +42,8 @@ import process
 from process import is_authenticated, setup_isolated_home
 
 _EXPECTED_ARGV = ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity"]
+# agy >= 1.5.30 keeps the unified sign-in under this account instead.
+_EXPECTED_UNIFIED_ARGV = ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity-unified"]
 
 # What `security find-generic-password -s gemini -a antigravity` prints on a
 # hit (sanitized; the real output lists more attributes, never the secret).
@@ -53,6 +55,23 @@ _SECURITY_STDOUT_HIT = (
     b'    "acct"<blob>="antigravity"\n'
     b'    "svce"<blob>="gemini"\n'
 )
+
+
+_SECURITY_STDOUT_UNIFIED_HIT = _SECURITY_STDOUT_HIT.replace(
+    b'"acct"<blob>="antigravity"', b'"acct"<blob>="antigravity-unified"'
+)
+
+
+def _security_by_account(hits):
+    """subprocess.run stand-in: rc 0 + item stdout for accounts in ``hits``, else rc 44."""
+
+    def run(argv, **kwargs):
+        account = argv[argv.index("-a") + 1]
+        if account in hits:
+            return _security_result(hits[account])
+        return _security_result(returncode=44)
+
+    return run
 
 
 def _security_result(stdout=b"", returncode=0):
@@ -99,19 +118,43 @@ class KeychainProbeTests(unittest.TestCase):
                 "process._linux_keyring_present", side_effect=AssertionError("Linux probe ran on darwin")
             ), patch("process.subprocess.run", return_value=_security_result(stdout, returncode=returncode)) as run:
                 self.assertIs(is_authenticated(), returncode == 0)
-                run.assert_called_once()
-                self.assertEqual(run.call_args.args[0], _EXPECTED_ARGV)
+                # A legacy hit stops at one probe; a miss also tries the
+                # unified account. Both are the security probe.
+                probed = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(probed, [_EXPECTED_ARGV] if returncode == 0 else [_EXPECTED_ARGV, _EXPECTED_UNIFIED_ARGV])
+
+    def test_unified_keychain_item_authenticates(self):
+        # agy 1.5.30 drops the legacy item after the unified sign-in.
+        with _macos(), patch(
+            "process.subprocess.run",
+            side_effect=_security_by_account({"antigravity-unified": _SECURITY_STDOUT_UNIFIED_HIT}),
+        ) as run:
+            self.assertIs(is_authenticated(), True)
+            self.assertEqual([c.args[0] for c in run.call_args_list], [_EXPECTED_ARGV, _EXPECTED_UNIFIED_ARGV])
+
+    def test_unified_probe_requires_the_unified_account_marker(self):
+        # rc 0 for the unified query but stdout naming another account is a miss.
+        for stdout in (_SECURITY_STDOUT_HIT, _SECURITY_STDOUT_HIT.replace(
+            b'"acct"<blob>="antigravity"', b'"acct"<blob>="antigravity-unified-cli"'
+        )):
+            with self.subTest(stdout=stdout), _macos(), patch(
+                "process.subprocess.run", side_effect=_security_by_account({"antigravity-unified": stdout})
+            ):
+                self.assertIs(is_authenticated(), False)
 
     def test_probe_never_asks_for_the_secret(self):
         # -g prints the password to stderr and -w prints it alone to stdout;
         # neither may ever be part of the argv.
         with _macos(), patch("process.subprocess.run", return_value=_security_result(_SECURITY_STDOUT_HIT)) as run:
             is_authenticated()
-            argv = run.call_args.args[0]
+        with _macos(), patch("process.subprocess.run", return_value=_security_result(returncode=44)) as miss:
+            is_authenticated()
+        for call in [*run.call_args_list, *miss.call_args_list]:
+            argv = call.args[0]
             self.assertNotIn("-g", argv)
             self.assertNotIn("-w", argv)
-            self.assertIs(run.call_args.kwargs.get("stderr"), subprocess.DEVNULL)
-            self.assertIn("timeout", run.call_args.kwargs)
+            self.assertIs(call.kwargs.get("stderr"), subprocess.DEVNULL)
+            self.assertIn("timeout", call.kwargs)
 
     def test_item_not_found_is_unauthenticated(self):
         # rc 44 is errSecItemNotFound: "The specified item could not be found".
